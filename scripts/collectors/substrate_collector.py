@@ -313,6 +313,7 @@ def main() -> int:
         # Workload confound controls — instructions and cycles for IPC
         "instructions",
         "cycles",
+        "power/energy-pkg/",  # package energy (RAPL), added for the steering batch
     ]
 
     # Probe optional events
