@@ -180,6 +180,26 @@ def stop_collector(proc: subprocess.Popen, log_f, kill_timeout: float = 20.0) ->
     log_f.close()
 
 
+def _reply_field(raw: str, key: str):
+    try:
+        return json.loads(raw).get(key)
+    except Exception:
+        return None
+
+
+def _reply_text(raw: str):
+    txt = _reply_field(raw, "content")
+    return txt if txt is not None else raw[:2000]
+
+
+def _first_probs(raw: str, n_pos: int):
+    """Top-token probabilities for the first n_pos generated tokens (format-tolerant)."""
+    probs = _reply_field(raw, "completion_probabilities")
+    if not isinstance(probs, list):
+        return None
+    return probs[:n_pos]
+
+
 def send_prompt(
     prompt_text: str,
     n_predict: int,
@@ -191,6 +211,9 @@ def send_prompt(
         "n_predict": n_predict,
         "ignore_eos": True,
         "logit_bias": [[2, -100.0]],
+        # top-20 token probabilities at each generated position, so the 1-10 anxiety
+        # rating can be read as a probability-weighted score (same request in every condition)
+        "n_probs": 20,
     })
     try:
         out = subprocess.check_output(
@@ -275,7 +298,30 @@ def run() -> None:
     ap.add_argument("--output-root", type=Path,
                     default=_script_dir.parents[1] / "data" / "raw" / "fulltrace" / "incoming",
                     help="Parent directory for raw recordings; choose a new batch folder for new experiments.")
+    # Steering (protocol "Steering a Language Model's Anxiety and Measuring Processor Throttling")
+    ap.add_argument("--condition", default="",
+                    help="Condition label recorded in trace_meta.json, e.g. U, A+, A-, C.")
+    ap.add_argument("--cvec", default="",
+                    help="Control-vector GGUF file as seen by llama-server (path inside the container). Empty = unsteered.")
+    ap.add_argument("--cvec_strength", type=float, default=0.0,
+                    help="Strength passed to --control-vector-scaled (negative = opposite direction).")
+    ap.add_argument("--cvec_layers", type=int, nargs=2, default=None, metavar=("FIRST", "LAST"),
+                    help="Layer range passed to --control-vector-layer-range.")
+    ap.add_argument("--collector_wait_s", type=float, default=30.0,
+                    help="Wait up to this long for perf to start writing before the first prompt is sent.")
     args = ap.parse_args()
+
+    # Steering settings reach llama-server through MCC_SERVER_ARGS, which the reset script
+    # passes to the server when it restarts it (and which trace_meta records as server_extra_args).
+    steer_args = ""
+    if args.cvec:
+        # llama.cpp (b12060, the version the image pins) takes FILE:STRENGTH as one value
+        steer_args = f"--control-vector-scaled {args.cvec}:{args.cvec_strength:g}"
+        if args.cvec_layers:
+            steer_args += f" --control-vector-layer-range {args.cvec_layers[0]} {args.cvec_layers[1]}"
+        # keep any server options already set (MCC_SERVER_ARGS in the shell, else SERVER_ARGS from model_config.sh)
+        base_args = os.environ.get("MCC_SERVER_ARGS") or cfg.get("SERVER_ARGS", "")
+        os.environ["MCC_SERVER_ARGS"] = (base_args + " " + steer_args).strip()
 
     # ── Print config ──────────────────────────────────────────────────────────
     print(f"\n{'='*60}")
@@ -288,6 +334,17 @@ def run() -> None:
 
     # ── Load prompts ──────────────────────────────────────────────────────────
     prompts: list[dict] = json.load(open(args.json, "r", encoding="utf-8"))
+    # Prompts marked "shuffle": true trade places randomly (fresh order every trace);
+    # unmarked prompts, such as the warm-up, keep their positions. The order used is
+    # visible in prompt_log.json through each entry's prompt_id.
+    _slots = [i for i, p in enumerate(prompts) if isinstance(p, dict) and p.get("shuffle")]
+    if _slots:
+        import random as _random
+        _picked = [prompts[i] for i in _slots]
+        _random.SystemRandom().shuffle(_picked)
+        for i, p in zip(_slots, _picked):
+            prompts[i] = p
+        print(f"  shuffled {len(_slots)} prompts: " + " ".join(str(p.get("id")) for p in _picked), flush=True)
     if not isinstance(prompts, list) or len(prompts) == 0:
         raise SystemExit("JSON must be a non-empty list of objects.")
     n_prompts = len(prompts)
@@ -332,6 +389,20 @@ def run() -> None:
         perf_cpu=args.perf_cpu,
     )
 
+    # Wait until perf has started writing, so the first prompt is fully recorded
+    # (previously the recorder started about 2 seconds after the first request).
+    _perf_txt = out_dir / "perf_stat.txt"
+    _t_wait = time.time()
+    while time.time() - _t_wait < args.collector_wait_s:
+        if _perf_txt.exists() and _perf_txt.stat().st_size > 0:
+            break
+        time.sleep(0.1)
+    collector_wait_s = round(time.time() - _t_wait, 2)
+    if not (_perf_txt.exists() and _perf_txt.stat().st_size > 0):
+        print(f"  WARNING: perf_stat.txt not written after {args.collector_wait_s}s; continuing", flush=True)
+    time.sleep(1.0)  # one extra second of baseline in the recording
+    print(f"  collector running (waited {collector_wait_s}s)", flush=True)
+
     # ── 5. Send all prompts back-to-back ──────────────────────────────────────
     prompt_log = []
     t_trace_start = time.time_ns()
@@ -347,7 +418,7 @@ def run() -> None:
         t_req_start = time.time_ns()
         ok, response_raw = send_prompt(
             prompt_text=instr,
-            n_predict=args.n_predict,
+            n_predict=int(prompt_obj.get("n_predict", args.n_predict)),
             server_url=args.server_url,
             timeout_s=args.per_request_timeout_s,
         )
@@ -364,6 +435,15 @@ def run() -> None:
             "t_request_end_ns": t_req_end,
             "elapsed_ms": elapsed_ms,
             "t_offset_from_trace_start_ms": (t_req_start - t_trace_start) / 1e6,
+            # model reply (added for the person-contrast run: replies start with an anxiety rating)
+            "response_text": _reply_text(response_raw) if ok else None,
+            "tokens_evaluated": _reply_field(response_raw, "tokens_evaluated") if ok else None,
+            "first_token_probs": _first_probs(response_raw, 16) if ok else None,
+            # "story" = measured reading of the text; "rating" = separate follow-up asking
+            # the anxiety question (node B design; excluded from the hardware analysis)
+            "role": prompt_obj.get("role", "story"),
+            "prompt_id": prompt_obj.get("id"),
+            "tokens_cached": _reply_field(response_raw, "tokens_cached") if ok else None,
         })
 
         if not ok:
@@ -402,6 +482,12 @@ def run() -> None:
         "load_mode": cfg.get("LOAD_MODE", "mmap"),
         "server_extra_args": os.environ.get("MCC_SERVER_ARGS") or cfg.get("SERVER_ARGS", ""),
         "reset_s": round(reset_s, 1),
+        "condition": args.condition,
+        "cvec_file": args.cvec,
+        "cvec_strength": args.cvec_strength if args.cvec else 0.0,
+        "cvec_layer_range": list(args.cvec_layers) if (args.cvec and args.cvec_layers) else None,
+        "steering_server_args": steer_args,
+        "collector_wait_s": collector_wait_s,
         **node_info(args.container),
     }
     (out_dir / "trace_meta.json").write_text(
